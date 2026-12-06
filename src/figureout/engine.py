@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 
 from figureout.llm import LLM, get_llm_client, build_tool_result_messages
 from figureout.roles import RoleDefinition, build_classification_prompt
+from figureout.tools import MCPToolAdapter
 from figureout.utils import _extract_json, _parse_bool_env
 
 
@@ -203,37 +204,30 @@ class FigureOut:
 
         self.chat_lite = get_llm_client(self.llm, api_key=self.api_key, llm_version=self.lite_llm_version, max_output_tokens=self.max_output_tokens, max_retries=self.max_retries, timeout=self.timeout, reasoning_effort=self.reasoning_effort)
 
-        if mcp_server is not None:
-            self.tools = [
-                {
-                    "name": name,
-                    "description": tool.description,
-                    "inputSchema": tool.parameters,
-                }
-                for name, tool in mcp_server._tool_manager._tools.items()
-            ]
-            self.tool_handlers = {
-                name: tool.fn
-                for name, tool in mcp_server._tool_manager._tools.items()
-            }
-        else:
-            self.tools = None
-            self.tool_handlers = {}
+        # Tools are discovered lazily on the first run(), since listing them is async
+        self._tool_adapter = MCPToolAdapter(mcp_server) if mcp_server is not None else None
+        self.tools: list[dict] | None = None
+        self._tool_names: set[str] = set()
+        self._tools_loaded = False
+
+    async def _ensure_tools(self) -> None:
+        """Discover the MCP server's tools once, through its public API."""
+        if self._tool_adapter is None or self._tools_loaded:
+            return
+        tools = await self._tool_adapter.list_tools()
+        self._tools_loaded = True
+        self._tool_names = {t["name"] for t in tools}
+        self.tools = tools or None
 
     async def _execute_tool(self, tool_name: str, tool_args) -> str:
         """Execute a tool by name and return its result as a string."""
-        handler = self.tool_handlers.get(tool_name)
-        if not handler:
+        if tool_name not in self._tool_names:
             return json.dumps({"error": f"Unknown tool: {tool_name}"})
-        if isinstance(tool_args, dict):
-            result = await handler(**tool_args)
-        elif isinstance(tool_args, list):
-            result = await handler(*tool_args)
-        else:
-            result = await handler(tool_args)
-        if isinstance(result, str):
-            return result
-        return json.dumps(result)
+        if tool_args is None:
+            tool_args = {}
+        if not isinstance(tool_args, dict):
+            raise TypeError(f"Tool arguments must be a JSON object, got {type(tool_args).__name__}")
+        return await self._tool_adapter.call_tool(tool_name, tool_args)
 
     @staticmethod
     def _merge_responses(role_results: list[tuple[str, dict]]) -> dict:
@@ -284,6 +278,10 @@ class FigureOut:
         # Select roles: filter off-topic, cap by max_roles
         selected_roles = [r for r in roles if r != "off_topic"][:self.max_roles]
 
+        # Nothing matched: fall back to the user-defined off_topic role, if any
+        if not selected_roles and "off_topic" in self._roles:
+            selected_roles = ["off_topic"]
+
         if not selected_roles:
             off_topic_response = {"message": "I'm sorry, I'm not able to help with that query."}
             if self.verbose:
@@ -309,6 +307,8 @@ class FigureOut:
         else:
             user_content = user_query
 
+        await self._ensure_tools()
+
         assistant_messages = []
         # Totals include the classifier call so reported cost covers the whole pipeline
         total_input_tokens = classifier_input_tokens
@@ -333,13 +333,16 @@ class FigureOut:
                 {"role": "user", "content": user_content},
             ]
 
+            # The off_topic role only declines, so it gets no tools
+            role_tools = None if role_to_run == "off_topic" else self.tools
+
             role_tools_used = []
             role_input_tokens = 0
             role_output_tokens = 0
 
             for round_idx in range(self.max_tool_rounds + 1):
                 # Pass tools on all rounds except the last safety round
-                pass_tools = self.tools if round_idx < self.max_tool_rounds else None
+                pass_tools = role_tools if round_idx < self.max_tool_rounds else None
                 # Only enforce JSON mode on the final round (no tools); on tool rounds,
                 # json_mode can prevent some LLMs from making tool calls at all.
                 json_mode = pass_tools is None
