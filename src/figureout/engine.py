@@ -1,6 +1,7 @@
 """Core engine for FigureOut."""
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -15,10 +16,11 @@ from figureout.tools import MCPToolAdapter
 from figureout.utils import _extract_json, _parse_bool_env
 
 
-def _cache_key(query: str, context: str | None = None) -> str:
+def _cache_key(query: str, context: str | None = None, output_schema: str | None = None) -> str:
     key = query.strip().lower()
-    if context:
-        key += f"\x00{context.strip().lower()}"
+    key += f"\x00{context.strip().lower()}" if context else "\x00"
+    # The schema decides the shape of the response, so it is part of the key
+    key += f"\x00{output_schema}" if output_schema else "\x00"
     return key
 
 
@@ -256,16 +258,15 @@ class FigureOut:
             roles = [role]
             cache_key = None
         else:
-            cache_key = _cache_key(user_query, context)
+            cache_key = _cache_key(user_query, context, output_schema)
 
             # Full-response cache check — skip classification and LLM call entirely
             if self.cache_enabled and cache_key in self._response_cache:
-                cached_response = self._response_cache[cache_key]
                 self._response_cache.move_to_end(cache_key)
+                # Hand out a copy so callers that mutate the result cannot corrupt the cache
+                cached_response = copy.deepcopy(self._response_cache[cache_key])
                 if self.verbose:
-                    cached_debug = dict(cached_response["debug"])
-                    cached_debug["cached"] = True
-                    return {"response": cached_response["response"], "debug": cached_debug}
+                    cached_response["debug"]["cached"] = True
                 return cached_response
 
             try:
@@ -475,14 +476,17 @@ class FigureOut:
                     "assistant_messages": assistant_messages,
                 },
             }
-            if self.cache_enabled and cache_key is not None:
-                self._response_cache[cache_key] = result
-                if len(self._response_cache) > self.cache_size:
-                    self._response_cache.popitem(last=False)
+            self._cache_put(cache_key, result, all_tools_used)
             return result
 
-        if self.cache_enabled and cache_key is not None:
-            self._response_cache[cache_key] = merged
-            if len(self._response_cache) > self.cache_size:
-                self._response_cache.popitem(last=False)
+        self._cache_put(cache_key, merged, all_tools_used)
         return merged
+
+    def _cache_put(self, cache_key: str | None, response: dict, tools_used: list[str]) -> None:
+        """Store a copy of the response. Responses built from tool calls are live data
+        (seats, prices, availability), so they are never cached."""
+        if not self.cache_enabled or cache_key is None or tools_used:
+            return
+        self._response_cache[cache_key] = copy.deepcopy(response)
+        if len(self._response_cache) > self.cache_size:
+            self._response_cache.popitem(last=False)

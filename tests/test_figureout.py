@@ -709,3 +709,84 @@ def test_tool_result_shapes_mcp_fastmcp():
 def test_tool_result_shapes_standalone_fastmcp():
     fastmcp = pytest.importorskip("fastmcp")
     _check_shapes(_shape_server(fastmcp.FastMCP), exact_single_item_list=True)
+
+
+def test_openai_sends_max_completion_tokens():
+    assert _openai_create_kwargs(None)["max_completion_tokens"] == 16384
+
+
+def test_claude_joins_all_text_blocks():
+    from figureout.llm import get_llm_client
+    blocks = [
+        types.SimpleNamespace(type="text", text='{"a": '),
+        types.SimpleNamespace(type="text", text="1}"),
+    ]
+    response = types.SimpleNamespace(
+        content=blocks, stop_reason="end_turn",
+        usage=types.SimpleNamespace(input_tokens=3, output_tokens=4),
+    )
+    fake_anthropic = types.ModuleType("anthropic")
+    fake_anthropic.AsyncAnthropic = MagicMock()
+    fake_anthropic.AsyncAnthropic.return_value.messages.create = AsyncMock(return_value=response)
+    fake_anthropic.BadRequestError = type("BadRequestError", (Exception,), {})
+    with patch.dict(sys.modules, {"anthropic": fake_anthropic}):
+        chat = get_llm_client(LLM.CLAUDE, api_key="test", llm_version="claude-test")
+        result = asyncio.run(chat([{"role": "user", "content": "hi"}]))
+    assert result["text"] == '{"a": 1}'
+
+
+def _cached_pkg(mock_get_llm, main_responses, **kwargs):
+    mock_classify_chat = AsyncMock(return_value={
+        "text": json.dumps({"roles": ["discovery"]}), "input_tokens": 1, "output_tokens": 1,
+    })
+    mock_main_chat = AsyncMock(side_effect=main_responses)
+    mock_get_llm.side_effect = [mock_main_chat, mock_classify_chat]
+    return FigureOut(roles=ROLES, **kwargs), mock_main_chat
+
+
+def _final(payload):
+    return {
+        "text": json.dumps(payload), "input_tokens": 1, "output_tokens": 1, "tool_calls": [],
+        "assistant_message": {"role": "assistant", "content": "{}"},
+    }
+
+
+@patch("figureout.engine.get_llm_client")
+def test_cache_key_includes_output_schema(mock_get_llm):
+    pkg, main = _cached_pkg(mock_get_llm, [_final({"results": [], "summary": "s"}), _final({"count": 0})])
+    first = asyncio.run(pkg.run("find something"))
+    second = asyncio.run(pkg.run("find something", output_schema='{"count": int}'))
+    assert first == {"results": [], "summary": "s"}
+    assert second == {"count": 0}
+    assert main.call_count == 2
+
+
+@patch("figureout.engine.get_llm_client")
+def test_cache_returns_copies(mock_get_llm):
+    pkg, main = _cached_pkg(mock_get_llm, [_final({"results": [], "summary": "s"})])
+    first = asyncio.run(pkg.run("find something"))
+    first["results"].append("mutated")
+    second = asyncio.run(pkg.run("find something"))
+    assert second == {"results": [], "summary": "s"}
+    second["summary"] = "changed"
+    assert asyncio.run(pkg.run("find something"))["summary"] == "s"
+    assert main.call_count == 1
+
+
+@patch("figureout.engine.get_llm_client")
+def test_cache_verbose_hit_marks_cached_without_touching_store(mock_get_llm):
+    pkg, main = _cached_pkg(mock_get_llm, [_final({"results": [], "summary": "s"})], verbose=True)
+    assert asyncio.run(pkg.run("find something"))["debug"]["cached"] is False
+    assert asyncio.run(pkg.run("find something"))["debug"]["cached"] is True
+    assert next(iter(pkg._response_cache.values()))["debug"]["cached"] is False
+
+
+@patch("figureout.engine.get_llm_client")
+def test_tool_backed_responses_are_not_cached(mock_get_llm):
+    """Tool output is live data (seats, prices), so it must be fetched again every time."""
+    server, tool_calls = _make_mcp_server()
+    pkg, main = _cached_pkg(mock_get_llm, _tool_call_then_final() + _tool_call_then_final(), mcp_server=server)
+    asyncio.run(pkg.run("find something"))
+    asyncio.run(pkg.run("find something"))
+    assert len(tool_calls) == 2
+    assert not pkg._response_cache
