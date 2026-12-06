@@ -145,7 +145,7 @@ When a single role is selected, the result is returned directly (not wrapped in 
 
 ## `off_topic` Role
 
-Define an `"off_topic"` role to control fallback behavior. The classifier never selects it directly — it is used automatically when no other role matches:
+Define an `"off_topic"` role to control fallback behavior. The classifier never selects it directly — it is run automatically (without tools) when no other role matches. Without an `off_topic` role, FigureOut returns `{"message": "I'm sorry, I'm not able to help with that query."}`:
 
 ```python
 "off_topic": RoleDefinition(
@@ -157,10 +157,10 @@ Define an `"off_topic"` role to control fallback behavior. The classifier never 
 
 ## Tool Use (FastMCP)
 
-Pass a FastMCP server to enable tool calling:
+Pass a FastMCP server to enable tool calling. Tools can be plain or `async` functions:
 
 ```python
-from fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("my-server")
 
@@ -170,6 +170,10 @@ def search_products(query: str) -> list:
 
 concierge = FigureOut(llm="gemini", llm_version="gemini-2.0-flash", roles=ROLES, mcp_server=mcp)
 ```
+
+FigureOut uses only the server's public tool API, so standalone [`fastmcp`](https://github.com/jlowin/fastmcp) servers (2.x and 3.x) work too: `from fastmcp import FastMCP`. Install `fastmcp` separately if you use it. Tools are discovered on the first `run()` call.
+
+Give tools typed return annotations (for example `-> list[dict]` rather than `-> list`). With `mcp.server.fastmcp`, an untyped list is sent back one item per content block, so a one-item list reaches FigureOut as a single object.
 
 ### `interpret_tool_response`
 

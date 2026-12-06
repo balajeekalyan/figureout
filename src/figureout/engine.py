@@ -1,6 +1,7 @@
 """Core engine for FigureOut."""
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -11,13 +12,15 @@ logger = logging.getLogger(__name__)
 
 from figureout.llm import LLM, get_llm_client, build_tool_result_messages
 from figureout.roles import RoleDefinition, build_classification_prompt
+from figureout.tools import MCPToolAdapter
 from figureout.utils import _extract_json, _parse_bool_env
 
 
-def _cache_key(query: str, context: str | None = None) -> str:
+def _cache_key(query: str, context: str | None = None, output_schema: str | None = None) -> str:
     key = query.strip().lower()
-    if context:
-        key += f"\x00{context.strip().lower()}"
+    key += f"\x00{context.strip().lower()}" if context else "\x00"
+    # The schema decides the shape of the response, so it is part of the key
+    key += f"\x00{output_schema}" if output_schema else "\x00"
     return key
 
 
@@ -203,37 +206,30 @@ class FigureOut:
 
         self.chat_lite = get_llm_client(self.llm, api_key=self.api_key, llm_version=self.lite_llm_version, max_output_tokens=self.max_output_tokens, max_retries=self.max_retries, timeout=self.timeout, reasoning_effort=self.reasoning_effort)
 
-        if mcp_server is not None:
-            self.tools = [
-                {
-                    "name": name,
-                    "description": tool.description,
-                    "inputSchema": tool.parameters,
-                }
-                for name, tool in mcp_server._tool_manager._tools.items()
-            ]
-            self.tool_handlers = {
-                name: tool.fn
-                for name, tool in mcp_server._tool_manager._tools.items()
-            }
-        else:
-            self.tools = None
-            self.tool_handlers = {}
+        # Tools are discovered lazily on the first run(), since listing them is async
+        self._tool_adapter = MCPToolAdapter(mcp_server) if mcp_server is not None else None
+        self.tools: list[dict] | None = None
+        self._tool_names: set[str] = set()
+        self._tools_loaded = False
+
+    async def _ensure_tools(self) -> None:
+        """Discover the MCP server's tools once, through its public API."""
+        if self._tool_adapter is None or self._tools_loaded:
+            return
+        tools = await self._tool_adapter.list_tools()
+        self._tools_loaded = True
+        self._tool_names = {t["name"] for t in tools}
+        self.tools = tools or None
 
     async def _execute_tool(self, tool_name: str, tool_args) -> str:
         """Execute a tool by name and return its result as a string."""
-        handler = self.tool_handlers.get(tool_name)
-        if not handler:
+        if tool_name not in self._tool_names:
             return json.dumps({"error": f"Unknown tool: {tool_name}"})
-        if isinstance(tool_args, dict):
-            result = await handler(**tool_args)
-        elif isinstance(tool_args, list):
-            result = await handler(*tool_args)
-        else:
-            result = await handler(tool_args)
-        if isinstance(result, str):
-            return result
-        return json.dumps(result)
+        if tool_args is None:
+            tool_args = {}
+        if not isinstance(tool_args, dict):
+            raise TypeError(f"Tool arguments must be a JSON object, got {type(tool_args).__name__}")
+        return await self._tool_adapter.call_tool(tool_name, tool_args)
 
     @staticmethod
     def _merge_responses(role_results: list[tuple[str, dict]]) -> dict:
@@ -262,16 +258,15 @@ class FigureOut:
             roles = [role]
             cache_key = None
         else:
-            cache_key = _cache_key(user_query, context)
+            cache_key = _cache_key(user_query, context, output_schema)
 
             # Full-response cache check — skip classification and LLM call entirely
             if self.cache_enabled and cache_key in self._response_cache:
-                cached_response = self._response_cache[cache_key]
                 self._response_cache.move_to_end(cache_key)
+                # Hand out a copy so callers that mutate the result cannot corrupt the cache
+                cached_response = copy.deepcopy(self._response_cache[cache_key])
                 if self.verbose:
-                    cached_debug = dict(cached_response["debug"])
-                    cached_debug["cached"] = True
-                    return {"response": cached_response["response"], "debug": cached_debug}
+                    cached_response["debug"]["cached"] = True
                 return cached_response
 
             try:
@@ -283,6 +278,10 @@ class FigureOut:
 
         # Select roles: filter off-topic, cap by max_roles
         selected_roles = [r for r in roles if r != "off_topic"][:self.max_roles]
+
+        # Nothing matched: fall back to the user-defined off_topic role, if any
+        if not selected_roles and "off_topic" in self._roles:
+            selected_roles = ["off_topic"]
 
         if not selected_roles:
             off_topic_response = {"message": "I'm sorry, I'm not able to help with that query."}
@@ -309,6 +308,8 @@ class FigureOut:
         else:
             user_content = user_query
 
+        await self._ensure_tools()
+
         assistant_messages = []
         # Totals include the classifier call so reported cost covers the whole pipeline
         total_input_tokens = classifier_input_tokens
@@ -333,13 +334,16 @@ class FigureOut:
                 {"role": "user", "content": user_content},
             ]
 
+            # The off_topic role only declines, so it gets no tools
+            role_tools = None if role_to_run == "off_topic" else self.tools
+
             role_tools_used = []
             role_input_tokens = 0
             role_output_tokens = 0
 
             for round_idx in range(self.max_tool_rounds + 1):
                 # Pass tools on all rounds except the last safety round
-                pass_tools = self.tools if round_idx < self.max_tool_rounds else None
+                pass_tools = role_tools if round_idx < self.max_tool_rounds else None
                 # Only enforce JSON mode on the final round (no tools); on tool rounds,
                 # json_mode can prevent some LLMs from making tool calls at all.
                 json_mode = pass_tools is None
@@ -472,14 +476,17 @@ class FigureOut:
                     "assistant_messages": assistant_messages,
                 },
             }
-            if self.cache_enabled and cache_key is not None:
-                self._response_cache[cache_key] = result
-                if len(self._response_cache) > self.cache_size:
-                    self._response_cache.popitem(last=False)
+            self._cache_put(cache_key, result, all_tools_used)
             return result
 
-        if self.cache_enabled and cache_key is not None:
-            self._response_cache[cache_key] = merged
-            if len(self._response_cache) > self.cache_size:
-                self._response_cache.popitem(last=False)
+        self._cache_put(cache_key, merged, all_tools_used)
         return merged
+
+    def _cache_put(self, cache_key: str | None, response: dict, tools_used: list[str]) -> None:
+        """Store a copy of the response. Responses built from tool calls are live data
+        (seats, prices, availability), so they are never cached."""
+        if not self.cache_enabled or cache_key is None or tools_used:
+            return
+        self._response_cache[cache_key] = copy.deepcopy(response)
+        if len(self._response_cache) > self.cache_size:
+            self._response_cache.popitem(last=False)

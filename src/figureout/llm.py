@@ -171,7 +171,7 @@ def get_llm_client(llm: LLM, api_key: str | None = None, llm_version: str | None
         client = AsyncOpenAI(api_key=_resolve_api_key(llm, api_key))
 
         async def chat(messages: list[dict], tools: list[dict] | None = None, json_mode: bool = False, require_tool_use: bool = False) -> dict:
-            kwargs = {"model": model, "messages": messages}
+            kwargs = {"model": model, "messages": messages, "max_completion_tokens": max_output_tokens}
             if reasoning_effort is not None:
                 kwargs["reasoning_effort"] = reasoning_effort
             if json_mode:
@@ -347,7 +347,7 @@ def get_llm_client(llm: LLM, api_key: str | None = None, llm_version: str | None
             text = ""
             for block in response.content:
                 if block.type == "text":
-                    text = block.text
+                    text += block.text
                 elif block.type == "tool_use":
                     tools_used.append(block.name)
                     parsed_tool_calls.append({
